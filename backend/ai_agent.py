@@ -22,42 +22,96 @@ def emergency_call_tool() -> None:
 
 
 
-import googlemaps
-from config import GOOGLE_MAPS_API_KEY
-gmaps = googlemaps.Client(key=GOOGLE_MAPS_API_KEY) if GOOGLE_MAPS_API_KEY else None
+import requests
 
+HEADERS = {
+    "User-Agent": "NeuroNestApp-Rehan-FYP/1.0 (rehan54691@gmail.com)",
+    "Accept-Language": "en",
+}
+RADIUS = 5000
+
+OVERPASS_URLS = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+]
+
+def _overpass(lat, lng, radius, filters):
+    q = "[out:json][timeout:10];(" + "".join(
+        f"nwr(around:{radius},{lat},{lng}){f};" for f in filters
+    ) + ");out center 10;"
+    for url in OVERPASS_URLS:
+        try:
+            r = requests.post(url, data={"data": q}, headers=HEADERS, timeout=12)
+            if r.status_code == 200:
+                return r.json().get("elements", [])
+        except Exception:
+            pass
+    return None  # all servers failed
+
+def _nominatim_places(location, term):
+    try:
+        r = requests.get("https://nominatim.openstreetmap.org/search",
+                         params={"q": f"{term} in {location}", "format": "json", "limit": 5},
+                         headers=HEADERS, timeout=15)
+        return r.json() if r.status_code == 200 else []
+    except Exception:
+        return []
 
 @tool
 def find_nearby_therapists_by_location(location: str) -> str:
     """
-    Finds real therapists near the specified location using Google Maps API.
-    
+    Finds therapists and mental health clinics near the specified location
+    using OpenStreetMap data.
+
     Args:
-        location (str): The city or area to search.
-    
+        location (str): The city or area to search, e.g. "Madina Town, Faisalabad".
+
     Returns:
-        str: A list of therapist names, addresses, and phone numbers.
+        str: A list of names, addresses, and phone numbers.
     """
-    geocode_result = gmaps.geocode(location)
-    lat_lng = geocode_result[0]['geometry']['location']
-    lat, lng = lat_lng['lat'], lat_lng['lng']
-    places_result = gmaps.places_nearby(
-            location=(lat, lng),
-            radius=5000,
-            keyword="Psychotherapist"
-        )
-    output = [f"Therapists near {location}:"]
-    top_results = places_result['results'][:5]
-    for place in top_results:
-            name = place.get("name", "Unknown")
-            address = place.get("vicinity", "Address not available")
-            details = gmaps.place(place_id=place["place_id"], fields=["formatted_phone_number"])
-            phone = details.get("result", {}).get("formatted_phone_number", "Phone not available")
+    try:
+        r = requests.get("https://nominatim.openstreetmap.org/search",
+                         params={"q": location, "format": "json", "limit": 1},
+                         headers=HEADERS, timeout=15)
+        if r.status_code != 200:
+            return f"Geocoding failed (status {r.status_code})."
+        geo = r.json()
+        if not geo:
+            return f"Could not find the location '{location}'."
+        lat, lng = geo[0]["lat"], geo[0]["lon"]
 
-            output.append(f"- {name} | {address} | {phone}")
+        output = []
+        places = _overpass(lat, lng, RADIUS, [
+            '["healthcare"~"psychotherapist|psychologist|counselling"]',
+            '["healthcare:speciality"~"psychiatry|psychotherapy"]',
+        ])
+        if places:
+            output.append(f"Therapists near {location}:")
+            for p in places[:5]:
+                t = p.get("tags", {})
+                name = t.get("name", "Unknown")
+                addr = ", ".join(x for x in [t.get("addr:street"), t.get("addr:city")] if x) \
+                       or "Address not available"
+                phone = t.get("phone") or t.get("contact:phone") or "Phone not available"
+                output.append(f"- {name} | {addr} | {phone}")
+            return "\n".join(output)
 
-    
-    return "\n".join(output)
+        # Backup: plain Nominatim search (fast, no Overpass)
+        for term, label in [("psychologist", "Therapists"),
+                            ("psychiatrist", "Psychiatrists"),
+                            ("hospital", "Hospitals")]:
+            res = _nominatim_places(location, term)
+            if res:
+                output.append(f"{label} near {location}:")
+                for p in res[:5]:
+                    full = p.get("display_name", "Unknown")
+                    name = p.get("name") or full.split(",")[0]
+                    output.append(f"- {name} | {full} | Phone not available")
+                return "\n".join(output)
+
+        return f"No results found near {location}."
+    except Exception as e:
+        return f"Location search failed: {e}"
 
 
 # Step1: Create an AI Agent & Link to backend
@@ -76,7 +130,7 @@ You are an AI engine supporting mental health conversations with warmth and vigi
 You have access to three tools:
 
 1. `ask_mental_health_specialist`: Use this tool to answer all emotional or psychological queries with therapeutic guidance.
-2. `locate_therapist_tool`: Use this tool if the user asks about nearby therapists or if recommending local professional help would be beneficial.
+2. `find_nearby_therapists_by_location`: Use this tool if the user asks about nearby therapists or if recommending local professional help would be beneficial.
 3. `emergency_call_tool`: Use this immediately if the user expresses suicidal thoughts, self-harm intentions, or is in crisis.
 
 Always take necessary action. Respond kindly, clearly, and supportively.
